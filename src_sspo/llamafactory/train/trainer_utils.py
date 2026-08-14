@@ -142,6 +142,29 @@ def create_ref_model(
     return ref_model
 
 
+def create_sspo_reward_model(
+    model_args: "ModelArguments", finetuning_args: "FinetuningArguments"
+) -> Optional["PreTrainedModel"]:
+    """
+    Creates a fixed causal LM scorer for SSPO thresholding.
+    """
+    if finetuning_args.sspo_reward_model is None:
+        return None
+
+    reward_model_args = ModelArguments.copyfrom(
+        model_args,
+        model_name_or_path=finetuning_args.sspo_reward_model,
+        adapter_name_or_path=finetuning_args.sspo_reward_model_adapters,
+        quantization_bit=finetuning_args.sspo_reward_model_quantization_bit,
+    )
+    reward_finetuning_args = FinetuningArguments()
+    tokenizer = load_tokenizer(reward_model_args)["tokenizer"]
+    reward_model = load_model(tokenizer, reward_model_args, reward_finetuning_args, is_trainable=False)
+    logger.info_rank0(f"Loaded fixed SSPO reward model from {finetuning_args.sspo_reward_model}")
+    logger.warning_rank0("Please ensure the policy model and fixed SSPO reward model share SAME tokenizer and vocabulary.")
+    return reward_model
+
+
 def create_reward_model(
     model: "AutoModelForCausalLMWithValueHead", model_args: "ModelArguments", finetuning_args: "FinetuningArguments"
 ) -> Optional["AutoModelForCausalLMWithValueHead"]:

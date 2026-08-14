@@ -140,7 +140,7 @@ class RLHFArguments:
         default=0.0,
         metadata={"help": "The supervised fine-tuning loss coefficient in DPO training."},
     )
-    pref_loss: Literal["sigmoid", "hinge", "ipo", "kto_pair", "orpo", "simpo"] = field(
+    pref_loss: Literal["sigmoid", "hinge", "ipo", "kto_pair", "orpo", "simpo", "sspo"] = field(
         default="sigmoid",
         metadata={"help": "The type of DPO loss to use."},
     )
@@ -181,6 +181,30 @@ class RLHFArguments:
     sspo_base: Optional[Literal["dpo", "simpo"]] = field(
         default="simpo",
         metadata={"help": "The base model for SSPO training."}
+    )
+    sspo_reward_model: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to a fixed checkpoint used to score labeled data for SSPO thresholding."}
+    )
+    sspo_reward_model_adapters: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to adapter weights for the fixed SSPO reward checkpoint."}
+    )
+    sspo_reward_model_quantization_bit: Optional[int] = field(
+        default=None,
+        metadata={"help": "The number of bits to quantize the fixed SSPO reward checkpoint."}
+    )
+    sspo_generation_max_new_tokens: int = field(
+        default=128,
+        metadata={"help": "Maximum number of tokens generated online by the student model for SSPO unlabeled loss."}
+    )
+    sspo_srkl_coef: float = field(
+        default=0.0,
+        metadata={"help": "Coefficient for the SSPO skewed reverse KL loss on student-generated responses."}
+    )
+    sspo_srkl_alpha: float = field(
+        default=0.1,
+        metadata={"help": "Mixture weight for the student-detached distribution in SSPO skewed reverse KL."}
     )
     
     ppo_buffer_size: int = field(
@@ -513,6 +537,12 @@ class FinetuningArguments(
         assert self.finetuning_type in ["lora", "freeze", "full"], "Invalid fine-tuning method."
         assert self.ref_model_quantization_bit in [None, 8, 4], "We only accept 4-bit or 8-bit quantization."
         assert self.reward_model_quantization_bit in [None, 8, 4], "We only accept 4-bit or 8-bit quantization."
+        assert self.sspo_reward_model_quantization_bit in [None, 8, 4], "We only accept 4-bit or 8-bit quantization."
+
+        if self.stage == "dpo" and self.pref_loss == "sspo" and self.sspo_reward_model is None:
+            raise ValueError("`sspo_reward_model` is necessary for SSPO training with fixed reward thresholding.")
+        if not 0.0 < self.sspo_srkl_alpha < 1.0:
+            raise ValueError("`sspo_srkl_alpha` must be between 0 and 1.")
 
         if self.stage == "ppo" and self.reward_model is None:
             raise ValueError("`reward_model` is necessary for PPO training.")

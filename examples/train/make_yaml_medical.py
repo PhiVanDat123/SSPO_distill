@@ -111,6 +111,9 @@ sspo_priors = [0.1, 0.3, 0.7, 0.9, 0.01, 0.09]
 sspo_gamma_mins = [round(1093/(1093+20479), 4)] # n_L / (n_L + n_U) # 10935, 20479
 sspo_gamma_0s = [1.0]
 sspo_bases = ["simpo"]  # Add sspo_base options
+sspo_reward_models = ["YOUR_FIXED_REWARD_CHECKPOINT_PATH"]
+sspo_srkl_coef = 0.0
+sspo_srkl_alpha = 0.1
 
 # gpu 2개 기준 -> train batch size 총 64
 per_device_train_batch_sizes = [4]
@@ -135,10 +138,11 @@ for dataset in datasets:
                                     for sspo_prior in sspo_priors:
                                         for sspo_gamma_min in sspo_gamma_mins:
                                             for sspo_base in sspo_bases:
-                                                for cutoff_len in cutoff_lens:
-                                                    for beta in pref_betas:
-                                                        for simpo_gamma in simpo_gammas:
-                                                            combinations.append((dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo_prior, sspo_gamma_min, sspo_base, cutoff_len, beta, simpo_gamma))
+                                                for sspo_reward_model in sspo_reward_models:
+                                                    for cutoff_len in cutoff_lens:
+                                                        for beta in pref_betas:
+                                                            for simpo_gamma in simpo_gammas:
+                                                                combinations.append((dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo_prior, sspo_gamma_min, sspo_base, sspo_reward_model, cutoff_len, beta, simpo_gamma))
 
 print(f"We have {len(combinations)} combinations. Copy and paste the following command to the train-sspo-sweep.sh file.")
 print("======================")
@@ -148,7 +152,7 @@ backbone_name = get_backbone_name(model_path)
 yaml_dir = f"./examples/train/{backbone_name}/{method}/fb{fb_ratio}_ch{ch_ratio}/"
 os.makedirs(yaml_dir, exist_ok=True)
 
-for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo_prior, sspo_gamma_min, sspo_base, cutoff_len, beta, simpo_gamma) in combinations:
+for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo_prior, sspo_gamma_min, sspo_base, sspo_reward_model, cutoff_len, beta, simpo_gamma) in combinations:
     config = base_config.copy()
     
     if peft == "q-lora":
@@ -182,6 +186,9 @@ for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo
                 "sspo_prior": sspo_prior,
                 "simpo_gamma": simpo_gamma,
                 "sspo_base": sspo_base,
+                "sspo_reward_model": sspo_reward_model,
+                "sspo_srkl_coef": sspo_srkl_coef,
+                "sspo_srkl_alpha": sspo_srkl_alpha,
                 "sspo_min_labeled_per_batch": 2,  # Add minimum labeled data per batch
             })
 
@@ -223,6 +230,9 @@ for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo
                 "sspo_prior": sspo_prior,
                 "simpo_gamma": simpo_gamma,
                 "sspo_base": sspo_base,
+                "sspo_reward_model": sspo_reward_model,
+                "sspo_srkl_coef": sspo_srkl_coef,
+                "sspo_srkl_alpha": sspo_srkl_alpha,
                 "sspo_min_labeled_per_batch": 2,  # Add minimum labeled data per batch
             })
 
@@ -255,6 +265,9 @@ for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo
                 "sspo_prior": sspo_prior,
                 "simpo_gamma": simpo_gamma,
                 "sspo_base": sspo_base,
+                "sspo_reward_model": sspo_reward_model,
+                "sspo_srkl_coef": sspo_srkl_coef,
+                "sspo_srkl_alpha": sspo_srkl_alpha,
                 "sspo_min_labeled_per_batch": 2,  # Add minimum labeled data per batch
             })
 
@@ -269,4 +282,3 @@ for (dataset, lr, tb, eb, ga, epochs, rank, sspo_gamma_decay, sspo_gamma_0, sspo
             yaml.dump(config, file, default_flow_style=False)
     except Exception as e:
         print(f"Error occurred while creating file: {e}")
-

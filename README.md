@@ -20,6 +20,70 @@ pip install -r requirements.txt
 
 ### SSPO Training
 
+#### UltraFeedback binarized, SimPO-base SSPO, with skewed reverse KL
+
+Use this recipe when the labeled preference data is UltraFeedback binarized and the unlabeled prompts/responses come from UltraChat. The SSPO mode below uses SimPO for the labeled preference term (`sspo_base: simpo`) and enables the skewed reverse KL auxiliary loss on student-generated unlabeled responses. The SRKL alpha is `0.1`, matching the `base_alpha_2 = 0.1` default used by `/media/volume/ES_volumne/dat/distillm-2`.
+
+Set the fixed scorer checkpoint first. It must share the tokenizer/vocabulary with the policy model.
+
+```bash
+cd /media/volume/ES_volumne/dat/SSPO
+conda activate sspo
+
+export MODEL_PATH="meta-llama/Meta-Llama-3-8B-Instruct"
+export SSPO_REWARD_MODEL="/path/to/fixed/reward_or_sft_scorer_checkpoint"
+export FB_RATIO="0.1"
+export CH_RATIO="0.1"
+```
+
+Preprocess UltraFeedback binarized plus UltraChat unlabeled data:
+
+```bash
+python preprocessing_data/preprocessing_ultrachat.py \
+  --feedback_dataset llamafactory/ultrafeedback_binarized \
+  --feedback_train_split train \
+  --feedback_eval_split train \
+  --fb "${FB_RATIO}" \
+  --ch "${CH_RATIO}"
+```
+
+Generate the YAML with SSPO using SimPO as the base loss, and enable skewed reverse KL:
+
+```bash
+python examples/train/make_yaml.py \
+  --method sspo \
+  --peft lora \
+  --model_path "${MODEL_PATH}" \
+  --fb "${FB_RATIO}" \
+  --ch "${CH_RATIO}" \
+  --sspo_base simpo \
+  --sspo_reward_model "${SSPO_REWARD_MODEL}" \
+  --sspo_srkl_coef 0.1 \
+  --sspo_srkl_alpha 0.1
+```
+
+Run the generated command printed by `make_yaml.py`. For example:
+
+```bash
+export PYTHONPATH="./src_sspo:${PYTHONPATH}"
+export NCCL_P2P_DISABLE="1"
+export NCCL_IB_DISABLE="1"
+export CUDA_LAUNCH_BLOCKING=1
+export TORCH_USE_CUDA_DSA=1
+export FORCE_TORCHRUN=1
+export DISABLE_VERSION_CHECK=1
+
+# Optional:
+# export CUDA_VISIBLE_DEVICES="0,1"
+# export WANDB_PROJECT="YOUR_WANDB_PROJECT"
+# export WANDB_NAME="YOUR_RUN_NAME"
+# export WANDB_API_KEY="YOUR_WANDB_API_KEY"
+
+llamafactory-cli train ./examples/train/llama3-8b-it/sspo/fb0.1_ch0.1/fb0.1_ch0.1_lora_Meta-Llama-3-8B-Instruct_sspo_lr1e-05_rank8_beta10.0_margins2.0_prior0.5_gamma_decay0.001_gamma_init1.0_gamma_min0.2273_basesimpo_cutoff1024_ep2_tb4_eb4_ga8.yaml
+```
+
+If you change `MODEL_PATH`, `FB_RATIO`, or `CH_RATIO`, use the exact YAML path printed by `make_yaml.py`.
+
 1. Preprocess the data:
 ```bash
 python preprocessing_data/preprocessing_ultrachat.py --fb [feedback_ratio] --ch [chat_ratio]

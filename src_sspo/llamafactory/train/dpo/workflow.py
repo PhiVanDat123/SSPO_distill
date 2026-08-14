@@ -25,7 +25,7 @@ from ...extras.misc import calculate_tps
 from ...extras.ploting import plot_loss
 from ...hparams import ModelArguments
 from ...model import load_model, load_tokenizer
-from ..trainer_utils import create_modelcard_and_push, create_ref_model
+from ..trainer_utils import create_modelcard_and_push, create_ref_model, create_sspo_reward_model
 from .trainer import CustomDPOTrainer
 
 
@@ -101,6 +101,8 @@ def run_dpo(
     else:
         ref_model = None
 
+    sspo_reward_model = create_sspo_reward_model(model_args, finetuning_args) if finetuning_args.pref_loss == "sspo" else None
+
     training_args.remove_unused_columns = False
 
     if callbacks is None:
@@ -112,6 +114,7 @@ def run_dpo(
     trainer = CustomDPOTrainer(
         model=model,
         ref_model=ref_model,
+        sspo_reward_model=sspo_reward_model,
         args=training_args,
         finetuning_args=finetuning_args,
         data_collator=data_collator,

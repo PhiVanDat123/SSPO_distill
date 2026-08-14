@@ -42,11 +42,17 @@ args = argparse.ArgumentParser()
 args.add_argument("--train_num_ratio", type=float, default=1, help="The ratio of the training dataset to the original dataset. max is 1.")
 args.add_argument("--fb", type=float, default=0.1, help="The ratio of remaining the training dataset to the original feedback dataset. max is 1.")
 args.add_argument("--ch", type=float, default=0.1, help="The ratio of remaining the training dataset to the original unpaired (SFT) dataset. max is 1.")
+args.add_argument("--feedback_dataset", type=str, default="pvdhihihi/ultra-feedback", help="Hugging Face dataset id for paired UltraFeedback-style preference data.")
+args.add_argument("--feedback_train_split", type=str, default="train_prefs", help="Training split name for the feedback dataset.")
+args.add_argument("--feedback_eval_split", type=str, default="test_prefs", help="Evaluation split name for the feedback dataset.")
 args = args.parse_args()
 
 train_num_ratio = args.train_num_ratio
 ultrafeedback_keep_ratio = args.fb
 ultrachat_keep_ratio = args.ch
+feedback_dataset_name = args.feedback_dataset
+feedback_train_split = args.feedback_train_split
+feedback_eval_split = args.feedback_eval_split
 
 #@Alignment Handbook utils
 DEFAULT_CHAT_TEMPLATE = "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}"
@@ -111,6 +117,15 @@ def mix_datasets(dataset_mixer: dict, splits: Optional[List[str]] = None, shuffl
             except DatasetGenerationError:
                 # If not, check local dataset
                 dataset = load_from_disk(os.path.join(ds, split))
+            except Exception as err:
+                if ds == "pvdhihihi/ultra-feedback":
+                    fallback_ds = "pvdhihihi/ultra_dataset"
+                    logger.warning(
+                        f"Could not load {ds} split {split}: {err}. Trying fallback dataset {fallback_ds}."
+                    )
+                    dataset = load_dataset(fallback_ds, split=split)
+                else:
+                    raise
 
             if "train" in split:
                 raw_train_datasets.append(dataset)
@@ -286,12 +301,20 @@ def convert_to_json_format(dataset):
     return formatted_data
 
 
+def get_prompt(example):
+    if "prompt" in example and example["prompt"]:
+        return example["prompt"]
+    if "instruction" in example and example["instruction"]:
+        return example["instruction"]
+    raise KeyError("UltraFeedback example must contain either `prompt` or `instruction`.")
+
+
 
 ######## load dataset and preprocess #########
 
 raw_ultrafeedback = get_datasets(
-    {"HuggingFaceH4/ultrafeedback_binarized" : train_num_ratio},
-    splits = ["train_prefs", "test_prefs"],
+    {feedback_dataset_name: train_num_ratio},
+    splits=[feedback_train_split, feedback_eval_split],
 )
 
 # Load ultrachat_200k dataset
@@ -318,7 +341,7 @@ def create_combined_dataset(ultrafeedback, ultrachat):
     # Add ultrafeedback data
     for uf_example in tqdm(ultrafeedback, desc="Adding ultrafeedback data"):
         combined_example = {
-            "prompt": uf_example["prompt"],
+            "prompt": get_prompt(uf_example),
             "chosen": uf_example["chosen"],
             "rejected": uf_example["rejected"],
             "unlabeled": ""  # Empty string for unlabeled
@@ -375,8 +398,5 @@ with open(dataset_info_path, 'w', encoding='utf-8') as f:
     json.dump(dataset_info, f, ensure_ascii=False, indent=2)
 
 logger.info(f"Dataset info updated in '{dataset_info_path}'")
-
-
-
 
 
