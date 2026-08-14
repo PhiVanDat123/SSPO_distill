@@ -52,7 +52,7 @@ Generate the YAML with SSPO using SimPO as the base loss, and enable skewed reve
 ```bash
 python examples/train/make_yaml.py \
   --method sspo \
-  --peft lora \
+  --peft full \
   --model_path "${MODEL_PATH}" \
   --fb "${FB_RATIO}" \
   --ch "${CH_RATIO}" \
