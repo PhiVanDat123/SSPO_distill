@@ -42,9 +42,9 @@ args = argparse.ArgumentParser()
 args.add_argument("--train_num_ratio", type=float, default=1, help="The ratio of the training dataset to the original dataset. max is 1.")
 args.add_argument("--fb", type=float, default=0.1, help="The ratio of remaining the training dataset to the original feedback dataset. max is 1.")
 args.add_argument("--ch", type=float, default=0.1, help="The ratio of remaining the training dataset to the original unpaired (SFT) dataset. max is 1.")
-args.add_argument("--feedback_dataset", type=str, default="pvdhihihi/ultra-feedback", help="Hugging Face dataset id for paired UltraFeedback-style preference data.")
-args.add_argument("--feedback_train_split", type=str, default="train_prefs", help="Training split name for the feedback dataset.")
-args.add_argument("--feedback_eval_split", type=str, default="test_prefs", help="Evaluation split name for the feedback dataset.")
+args.add_argument("--feedback_dataset", type=str, default="pvdhihihi/ultra-feedback", help="Hugging Face dataset id for paired UltraFeedback-style preference data. Default: pvdhihihi/ultra-feedback.")
+args.add_argument("--feedback_train_split", type=str, default="train_prefs", help="Training split name for the feedback dataset. Default: train_prefs.")
+args.add_argument("--feedback_eval_split", type=str, default="test_prefs", help="Evaluation split name for the feedback dataset. Default: test_prefs.")
 args = args.parse_args()
 
 train_num_ratio = args.train_num_ratio
@@ -398,5 +398,4 @@ with open(dataset_info_path, 'w', encoding='utf-8') as f:
     json.dump(dataset_info, f, ensure_ascii=False, indent=2)
 
 logger.info(f"Dataset info updated in '{dataset_info_path}'")
-
 

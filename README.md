@@ -20,9 +20,9 @@ pip install -r requirements.txt
 
 ### SSPO Training
 
-#### UltraFeedback binarized, SimPO-base SSPO, with skewed reverse KL
+#### pvdhihihi/ultra-feedback, SimPO-base SSPO, with skewed reverse KL
 
-Use this recipe when the labeled preference data is UltraFeedback binarized and the unlabeled prompts/responses come from UltraChat. The SSPO mode below uses SimPO for the labeled preference term (`sspo_base: simpo`) and enables the skewed reverse KL auxiliary loss on student-generated unlabeled responses. The SRKL alpha is `0.1`, matching the `base_alpha_2 = 0.1` default used by `/media/volume/ES_volumne/dat/distillm-2`.
+Use this recipe when the labeled preference data is `pvdhihihi/ultra-feedback` and the unlabeled prompts/responses come from UltraChat. The SSPO mode below uses SimPO for the labeled preference term (`sspo_base: simpo`) and enables the skewed reverse KL auxiliary loss on student-generated unlabeled responses. The SRKL alpha is `0.1`, matching the `base_alpha_2 = 0.1` default used by `/media/volume/ES_volumne/dat/distillm-2`.
 
 Set the fixed scorer checkpoint first. It must share the tokenizer/vocabulary with the policy model.
 
@@ -36,13 +36,13 @@ export FB_RATIO="0.1"
 export CH_RATIO="0.1"
 ```
 
-Preprocess UltraFeedback binarized plus UltraChat unlabeled data:
+Preprocess `pvdhihihi/ultra-feedback` plus UltraChat unlabeled data:
 
 ```bash
 python preprocessing_data/preprocessing_ultrachat.py \
-  --feedback_dataset llamafactory/ultrafeedback_binarized \
-  --feedback_train_split train \
-  --feedback_eval_split train \
+  --feedback_dataset pvdhihihi/ultra-feedback \
+  --feedback_train_split train_prefs \
+  --feedback_eval_split test_prefs \
   --fb "${FB_RATIO}" \
   --ch "${CH_RATIO}"
 ```
