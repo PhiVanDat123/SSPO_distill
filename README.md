@@ -24,7 +24,7 @@ pip install -r requirements.txt
 
 Use this recipe when the labeled preference data is `pvdhihihi/ultra-feedback` and the unlabeled prompts/responses come from UltraChat. The SSPO mode below uses SimPO for the labeled preference term (`sspo_base: simpo`) and enables the skewed reverse KL auxiliary loss on student-generated unlabeled responses. The SRKL alpha is `0.1`, matching the `base_alpha_2 = 0.1` default used by `/media/volume/ES_volumne/dat/distillm-2`.
 
-Set the fixed scorer checkpoint first. It must share the tokenizer/vocabulary with the policy model.
+Follow the steps in this order: set variables, preprocess data, generate the YAML, then launch training. Set the fixed scorer checkpoint first. It must share the tokenizer/vocabulary with the policy model.
 
 ```bash
 cd /media/volume/ES_volumne/dat/SSPO
@@ -36,7 +36,7 @@ export FB_RATIO="0.1"
 export CH_RATIO="0.1"
 ```
 
-Preprocess `pvdhihihi/ultra-feedback` plus UltraChat unlabeled data:
+1. Preprocess `pvdhihihi/ultra-feedback` plus UltraChat unlabeled data:
 
 ```bash
 python preprocessing_data/preprocessing_ultrachat.py \
@@ -47,7 +47,7 @@ python preprocessing_data/preprocessing_ultrachat.py \
   --ch "${CH_RATIO}"
 ```
 
-Generate the YAML with SSPO using SimPO as the base loss, and enable skewed reverse KL:
+2. Generate the YAML with SSPO using SimPO as the base loss, full fine-tuning, and skewed reverse KL:
 
 ```bash
 python examples/train/make_yaml.py \
@@ -62,7 +62,7 @@ python examples/train/make_yaml.py \
   --sspo_srkl_alpha 0.1
 ```
 
-Run the generated command printed by `make_yaml.py`. For example:
+3. Run the generated command printed by `make_yaml.py`. Set the training environment first:
 
 ```bash
 export PYTHONPATH="./src_sspo:${PYTHONPATH}"
@@ -79,10 +79,15 @@ export DISABLE_VERSION_CHECK=1
 # export WANDB_NAME="YOUR_RUN_NAME"
 # export WANDB_API_KEY="YOUR_WANDB_API_KEY"
 
-llamafactory-cli train ./examples/train/llama3-8b-it/sspo/fb0.1_ch0.1/fb0.1_ch0.1_lora_Meta-Llama-3-8B-Instruct_sspo_lr1e-05_rank8_beta10.0_margins2.0_prior0.5_gamma_decay0.001_gamma_init1.0_gamma_min0.2273_basesimpo_cutoff1024_ep2_tb4_eb4_ga8.yaml
+# Copy the exact command printed by make_yaml.py. For the default values above, it will look like:
+llamafactory-cli train ./examples/train/llama3-8b-it/sspo/fb0.1_ch0.1/fb0.1_ch0.1_full_Meta-Llama-3-8B-Instruct_sspo_lr1e-05_beta10.0_margins2.0_prior0.5_gamma_decay0.001_gamma_init1.0_gamma_min0.2273_basesimpo_cutoff1024_ep2_tb4_eb4_ga8.yaml
 ```
 
-If you change `MODEL_PATH`, `FB_RATIO`, or `CH_RATIO`, use the exact YAML path printed by `make_yaml.py`.
+If you change `MODEL_PATH`, `FB_RATIO`, `CH_RATIO`, or `--peft`, use the exact YAML path printed by `make_yaml.py`.
+
+#### Other Datasets
+
+For the original UltraChat, medical, or business recipes, use the same order:
 
 1. Preprocess the data:
 ```bash
