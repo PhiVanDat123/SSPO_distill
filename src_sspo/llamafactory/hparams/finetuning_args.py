@@ -206,7 +206,15 @@ class RLHFArguments:
         default=0.1,
         metadata={"help": "Mixture weight for the student-detached distribution in SSPO skewed reverse KL."}
     )
-    
+    sspo_nll_coef: float = field(
+        default=0.0,
+        metadata={"help": "RPO-style NLL anchor on labeled chosen responses; bounds likelihood displacement."}
+    )
+    sspo_gamma_auto: bool = field(
+        default=True,
+        metadata={"help": "Derive sspo_gamma_decay from total steps so gamma reaches sspo_gamma_min at ~70% of training."}
+    )
+
     ppo_buffer_size: int = field(
         default=1,
         metadata={"help": "The number of mini-batches to make experience buffer in a PPO optimization step."},

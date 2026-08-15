@@ -87,7 +87,7 @@ base_config = {
     "stage": stage,
     "do_train": True,
     "finetuning_type": finetuning_type,
-    "template": "default", # please change this to preferred template. Refer to https://github.com/hiyouga/LLaMA-Factory
+    "template": "qwen", # please change this to preferred template. Refer to https://github.com/hiyouga/LLaMA-Factory
     "cutoff_len": 1024,
     "max_samples": 10000000,
     "overwrite_cache": True,
