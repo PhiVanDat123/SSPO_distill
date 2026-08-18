@@ -214,6 +214,18 @@ class RLHFArguments:
         default=True,
         metadata={"help": "Derive sspo_gamma_decay from total steps so gamma reaches sspo_gamma_min at ~70% of training."}
     )
+    sspo_use_vllm: bool = field(
+        default=False,
+        metadata={"help": "Generate SSPO unlabeled completions with a colocated per-rank vLLM engine instead of HF generate()."}
+    )
+    sspo_vllm_gpu_util: float = field(
+        default=0.10,
+        metadata={"help": "Fraction of GPU memory reserved by the colocated vLLM engine on each training GPU."}
+    )
+    sspo_vllm_max_model_len: int = field(
+        default=2048,
+        metadata={"help": "max_model_len for the colocated vLLM engine (prompt plus generated tokens)."}
+    )
 
     ppo_buffer_size: int = field(
         default=1,

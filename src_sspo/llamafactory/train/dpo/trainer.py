@@ -31,6 +31,8 @@ arXiv preprint arXiv:2403.13372.)
 
 import warnings
 import math
+import os
+import time
 from collections import defaultdict
 from contextlib import nullcontext
 from types import MethodType
@@ -115,6 +117,11 @@ class CustomDPOTrainer(DPOTrainer):
         self.sspo_srkl_alpha = finetuning_args.sspo_srkl_alpha
         self.sspo_nll_coef = getattr(finetuning_args, "sspo_nll_coef", 0.0)
         self.sspo_gamma_auto = getattr(finetuning_args, "sspo_gamma_auto", True)
+        # Colocated per-rank vLLM engine for SSPO online generation (lazy; see _ensure_vllm).
+        self.sspo_use_vllm = getattr(finetuning_args, "sspo_use_vllm", False)
+        self._vllm = None
+        self._vllm_synced_step = -1
+        self._last_gen_seconds = 0.0
 
         #! EDIT : Add moving average params for reward normalization
         self.reward_norm_momentum = 0.95  # moving average momentum value
@@ -310,6 +317,91 @@ class CustomDPOTrainer(DPOTrainer):
 
         return srkl_losses, fixed_generated_logps
 
+    def _ensure_vllm(self, model: "PreTrainedModel") -> None:
+        """
+        Creates the colocated per-rank vLLM engine (TRL-style: tensor_parallel_size=1 under
+        the existing torchrun launch via external_launcher, sharing each training GPU).
+        Engine init is collective across ranks, so every rank must reach this at the same
+        call site (get_batch_loss_metrics) rather than only on ranks that hold unlabeled rows.
+        """
+        if self._vllm is not None:
+            return
+        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")  # weight sync needs the in-process engine
+        from vllm import LLM
+
+        unwrapped = self.accelerator.unwrap_model(model)
+        self._vllm = LLM(
+            model=unwrapped.config._name_or_path,
+            dtype="bfloat16",
+            gpu_memory_utilization=self.finetuning_args.sspo_vllm_gpu_util,
+            max_model_len=self.finetuning_args.sspo_vllm_max_model_len,
+            distributed_executor_backend="external_launcher",
+            enable_prefix_caching=False,
+            seed=int(self.args.seed) + int(self.accelerator.process_index),
+        )
+        self._sync_vllm_weights(model)
+
+    def _vllm_model_handle(self):
+        """The engine's underlying nn.Module; the attribute path differs across vLLM versions."""
+        for path in (
+            "llm_engine.model_executor.driver_worker.model_runner.model",
+            "llm_engine.model_executor.driver_worker.worker.model_runner.model",
+            "llm_engine.engine_core.engine_core.model_executor.driver_worker.model_runner.model",
+        ):
+            obj = self._vllm
+            try:
+                for attr in path.split("."):
+                    obj = getattr(obj, attr)
+                return obj
+            except AttributeError:
+                continue
+        raise RuntimeError(
+            "Unsupported vLLM version: cannot reach the engine's model for weight sync; set `sspo_use_vllm: false`."
+        )
+
+    def _sync_vllm_weights(self, model: "PreTrainedModel") -> None:
+        """Copies the live policy weights into the colocated engine (same-GPU tensor copies)."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        handle = self._vllm_model_handle()
+        handle.load_weights((name, param.data) for name, param in unwrapped.named_parameters())
+        self._vllm_synced_step = int(self.state.global_step)
+
+    def _vllm_generate(
+        self, model: "PreTrainedModel", prompt_ids_list: List["torch.Tensor"], eos_token_id: Optional[int], device
+    ) -> List["torch.Tensor"]:
+        """Greedy completions (token ids) per prompt, matching the HF generate() settings."""
+        from vllm import SamplingParams
+
+        self._ensure_vllm(model)
+        if int(self.state.global_step) != self._vllm_synced_step:
+            self._sync_vllm_weights(model)
+
+        max_new = int(self.finetuning_args.sspo_generation_max_new_tokens)
+        max_len = int(self.finetuning_args.sspo_vllm_max_model_len)
+        prompts, params = [], []
+        for row in prompt_ids_list:
+            ids = [int(t) for t in row.tolist()]
+            if len(ids) > max_len - 1:  # defensive: keep the prompt tail, leave room to generate
+                ids = ids[-(max(max_len - max_new, 1) - 1):]
+            prompts.append({"prompt_token_ids": ids})
+            params.append(SamplingParams(temperature=0.0, max_tokens=max(min(max_new, max_len - len(ids)), 1)))
+        outputs = self._vllm.generate(prompts, params, use_tqdm=False)
+
+        completions = []
+        for out in outputs:
+            gen = out.outputs[0]
+            token_ids = list(gen.token_ids)
+            if gen.finish_reason == "stop" and eos_token_id is not None:
+                # HF generate() keeps the eos token in the sequence; normalize to that
+                # regardless of whether this vLLM version includes the stop token.
+                while token_ids and token_ids[-1] == eos_token_id:
+                    token_ids = token_ids[:-1]
+                token_ids.append(eos_token_id)
+            if not token_ids:
+                token_ids = [eos_token_id if eos_token_id is not None else 0]
+            completions.append(torch.tensor(token_ids, dtype=torch.long, device=device))
+        return completions
+
     def _generate_student_unlabeled_logps(
         self, model: "PreTrainedModel", batch: Dict[str, "torch.Tensor"]
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
@@ -320,6 +412,7 @@ class CustomDPOTrainer(DPOTrainer):
         num_rejected = batch["num_rejected"].item() if "num_rejected" in batch else 0
         num_unlabeled = batch["num_unlabeled"].item() if "num_unlabeled" in batch else 0
         if num_unlabeled == 0:
+            self._last_gen_seconds = 0.0
             device = next(model.parameters()).device
             empty = torch.tensor([], device=device)
             return empty, empty.clone(), empty.clone()
@@ -346,44 +439,53 @@ class CustomDPOTrainer(DPOTrainer):
             prompt_lengths.append(prompt_len)
             prompt_ids_list.append(row_input_ids[:prompt_len])
 
-        # Left-pad prompts: generate() appends at the sequence end, so right padding would
-        # start every completion at the padded column and condition its first token on PAD.
-        prompt_input_ids = (
-            pad_sequence([ids.flip(0) for ids in prompt_ids_list], batch_first=True, padding_value=pad_token_id)
-            .flip(1)
-            .to(device)
-        )
-        prompt_attention_mask = prompt_input_ids.ne(pad_token_id).long()
+        gen_start = time.perf_counter()
+        if self.sspo_use_vllm:
+            completions = self._vllm_generate(model, prompt_ids_list, eos_token_id, device)
+        else:
+            # Left-pad prompts: generate() appends at the sequence end, so right padding would
+            # start every completion at the padded column and condition its first token on PAD.
+            prompt_input_ids = (
+                pad_sequence([ids.flip(0) for ids in prompt_ids_list], batch_first=True, padding_value=pad_token_id)
+                .flip(1)
+                .to(device)
+            )
+            prompt_attention_mask = prompt_input_ids.ne(pad_token_id).long()
 
-        was_training = model.training
-        model.eval()
-        with torch.no_grad():
-            with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
-                generated_input_ids = unwrapped_model.generate(
-                    input_ids=prompt_input_ids,
-                    attention_mask=prompt_attention_mask,
-                    max_new_tokens=self.finetuning_args.sspo_generation_max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=pad_token_id,
-                    eos_token_id=eos_token_id,
-                )
+            was_training = model.training
+            model.eval()
+            with torch.no_grad():
+                with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
+                    generated_input_ids = unwrapped_model.generate(
+                        input_ids=prompt_input_ids,
+                        attention_mask=prompt_attention_mask,
+                        max_new_tokens=self.finetuning_args.sspo_generation_max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=pad_token_id,
+                        eos_token_id=eos_token_id,
+                    )
 
-        if was_training:
-            model.train()
+            if was_training:
+                model.train()
+
+            prompt_width = prompt_input_ids.size(1)
+            completion_ids = generated_input_ids[:, prompt_width:]
+            completions = []
+            for row_idx in range(len(prompt_ids_list)):
+                completion = completion_ids[row_idx]
+                pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
+                if pad_positions.numel() > 0:  # generate() fills finished rows with pad
+                    completion = completion[: int(pad_positions[0].item())]
+                completions.append(completion)
+        self._last_gen_seconds = time.perf_counter() - gen_start
 
         # Re-pack each row contiguously (prompt + completion, no interior/left pads) so the
         # student and fixed-scorer forwards score the completion tokens at the positions
         # they were generated at.
-        prompt_width = prompt_input_ids.size(1)
-        completion_ids = generated_input_ids[:, prompt_width:]
         packed_rows = []
         packed_label_rows = []
         for row_idx, prompt_len in enumerate(prompt_lengths):
-            completion = completion_ids[row_idx]
-            pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
-            if pad_positions.numel() > 0:  # generate() fills finished rows with pad
-                completion = completion[: int(pad_positions[0].item())]
-            row = torch.cat([prompt_ids_list[row_idx].to(device), completion], dim=0)
+            row = torch.cat([prompt_ids_list[row_idx].to(device), completions[row_idx]], dim=0)
             row_labels = row.clone()
             row_labels[:prompt_len] = IGNORE_INDEX
             packed_rows.append(row)
@@ -738,6 +840,8 @@ class CustomDPOTrainer(DPOTrainer):
         device = next(model.parameters()).device
 
         if self.loss_type == "sspo":
+            if self.sspo_use_vllm and self._vllm is None:
+                self._ensure_vllm(model)  # collective init: every rank must reach this together
             labeled_batch = self._get_labeled_batch(batch)
             has_data = (
                 labeled_batch['num_chosen'].item() > 0 or labeled_batch['num_rejected'].item() > 0
@@ -759,7 +863,10 @@ class CustomDPOTrainer(DPOTrainer):
                 policy_chosen_logps_avg = policy_rejected_logps_avg = policy_unlabeled_logps_avg = empty
                 reference_chosen_logps = reference_rejected_logps = reference_unlabeled_logps = None
                 fixed_reward_chosen_logps = fixed_reward_rejected_logps = empty
+            unlabeled_path_start = time.perf_counter()
             generated_unlabeled_logps, generated_srkl_losses, fixed_generated_logps = self._generate_student_unlabeled_logps(model, batch)
+            metrics[f"{prefix}sspo/unlabeled_path_seconds"] = time.perf_counter() - unlabeled_path_start
+            metrics[f"{prefix}sspo/gen_seconds"] = self._last_gen_seconds
 
             losses, simpo_losses, orpo_losses, unlabeled_losses, chosen_rewards, rejected_rewards, unlabeled_rewards = self.compute_preference_loss(
                 policy_chosen_logps,

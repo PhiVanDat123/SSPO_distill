@@ -25,7 +25,7 @@ if [ "$SMOKE_EXIT" -ne 0 ]; then
 fi
 
 echo "=== SMOKE V3 PASSED — launching full v3 run in tmux session 'sspov3' ==="
-tmux kill-session -t sspov3 2>/dev/null || true
+tmux kill-session -t =sspov3 2>/dev/null || true  # "=" forces exact match: plain -t prefix-matches other session names
 tmux new-session -d -s sspov3 "
 cd /workspace/SSPO_distill
 source .venv/bin/activate

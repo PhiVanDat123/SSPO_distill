@@ -7,12 +7,12 @@ V3DIR=saves_qwen3_pair/sspo_v3_qwen3-1.7b_lr5e-06_2ep_srkl0.3_nll0
 
 echo '=== waiting for sspov3 training to start (preprocess + smoke must pass first) ==='
 for i in $(seq 1 360); do
-  tmux has-session -t sspov3 2>/dev/null && break
+  tmux has-session -t =sspov3 2>/dev/null && break
   sleep 30
 done
-tmux has-session -t sspov3 2>/dev/null || { echo 'sspov3 never appeared within 3h — preprocess or smoke failed?'; exit 1; }
+tmux has-session -t =sspov3 2>/dev/null || { echo 'sspov3 never appeared within 3h — preprocess or smoke failed?'; exit 1; }
 echo '=== waiting for sspov3 training to end ==='
-while tmux has-session -t sspov3 2>/dev/null; do sleep 60; done
+while tmux has-session -t =sspov3 2>/dev/null; do sleep 60; done
 sleep 15
 ls $V3DIR/model-*.safetensors >/dev/null 2>&1 || { echo 'V3 MODEL MISSING — aborting eval'; exit 1; }
 
