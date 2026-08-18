@@ -115,6 +115,7 @@ class CustomDPOTrainer(DPOTrainer):
         self.sspo_prior = finetuning_args.sspo_prior
         self.sspo_srkl_coef = finetuning_args.sspo_srkl_coef
         self.sspo_srkl_alpha = finetuning_args.sspo_srkl_alpha
+        self.sspo_kl_direction = getattr(finetuning_args, "sspo_kl_direction", "reverse")
         self.sspo_nll_coef = getattr(finetuning_args, "sspo_nll_coef", 0.0)
         self.sspo_gamma_auto = getattr(finetuning_args, "sspo_gamma_auto", True)
         # Colocated per-rank vLLM engine for SSPO online generation (lazy; see _ensure_vllm).
@@ -267,7 +268,8 @@ class CustomDPOTrainer(DPOTrainer):
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """
         One fixed-scorer forward over student generations, reused for two outputs:
-        the skewed reverse KL loss and the scorer's length-normalized log-prob of each
+        the skewed KL distillation loss (reverse or forward, per sspo_kl_direction)
+        and the scorer's length-normalized log-prob of each
         generation, which is the SSPO pseudo-label decision variable (the u-loss must be
         gated by the fixed scorer's judgment, not the student's self-likelihood).
         """
@@ -302,17 +304,35 @@ class CustomDPOTrainer(DPOTrainer):
             return torch.tensor([], device=device), fixed_generated_logps
 
         alpha = max(min(float(self.sspo_srkl_alpha), 1.0 - 1e-6), 1e-6)
-        mix_vocab_logps = torch.logsumexp(
-            torch.stack(
-                [
-                    math.log(1 - alpha) + teacher_vocab_logps,
-                    math.log(alpha) + student_vocab_logps.detach(),
-                ],
+        if self.sspo_kl_direction == "forward":
+            # Skewed forward KL (DistiLLM): KL(p || alpha*p + (1-alpha)*q), teacher as the
+            # expectation distribution. Gradient reaches the student only through the
+            # mixture, so the student term must stay live (not detached).
+            mix_vocab_logps = torch.logsumexp(
+                torch.stack(
+                    [
+                        math.log(alpha) + teacher_vocab_logps,
+                        math.log(1 - alpha) + student_vocab_logps,
+                    ],
+                    dim=0,
+                ),
                 dim=0,
-            ),
-            dim=0,
-        )
-        srkl_per_token = (student_vocab_logps.exp() * (student_vocab_logps - mix_vocab_logps)).sum(-1)
+            )
+            srkl_per_token = (teacher_vocab_logps.exp() * (teacher_vocab_logps - mix_vocab_logps)).sum(-1)
+        else:
+            # Skewed reverse KL (DistiLLM): KL(q || alpha*q + (1-alpha)*p), student as the
+            # expectation distribution with its mixture component detached.
+            mix_vocab_logps = torch.logsumexp(
+                torch.stack(
+                    [
+                        math.log(1 - alpha) + teacher_vocab_logps,
+                        math.log(alpha) + student_vocab_logps.detach(),
+                    ],
+                    dim=0,
+                ),
+                dim=0,
+            )
+            srkl_per_token = (student_vocab_logps.exp() * (student_vocab_logps - mix_vocab_logps)).sum(-1)
         srkl_losses = (srkl_per_token * loss_mask).sum(-1) / loss_mask.sum(-1).clamp(min=1)
 
         return srkl_losses, fixed_generated_logps

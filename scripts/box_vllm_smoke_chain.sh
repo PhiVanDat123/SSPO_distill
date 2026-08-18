@@ -6,8 +6,8 @@ set -uo pipefail
 cd /workspace/SSPO_distill
 mkdir -p logs
 
-echo '=== waiting for sspov3 + evalv3 to finish ==='
-while tmux has-session -t =sspov3pipe 2>/dev/null || tmux has-session -t =sspov3 2>/dev/null || tmux has-session -t =evalv3 2>/dev/null; do
+echo '=== waiting for v4 train + eval sessions to finish ==='
+while tmux has-session -t =v4pipe 2>/dev/null || tmux has-session -t =sspov4 2>/dev/null || tmux has-session -t =evalv4 2>/dev/null || tmux has-session -t =sspov3 2>/dev/null || tmux has-session -t =evalv3 2>/dev/null; do
   sleep 120
 done
 sleep 15

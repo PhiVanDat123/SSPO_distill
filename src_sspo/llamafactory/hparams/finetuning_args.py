@@ -204,7 +204,11 @@ class RLHFArguments:
     )
     sspo_srkl_alpha: float = field(
         default=0.1,
-        metadata={"help": "Mixture weight for the student-detached distribution in SSPO skewed reverse KL."}
+        metadata={"help": "Skew weight alpha for the expectation distribution's own mixture component in the SSPO skewed KL."}
+    )
+    sspo_kl_direction: Literal["reverse", "forward"] = field(
+        default="reverse",
+        metadata={"help": "Skewed KL direction on student generations: 'reverse' = KL(q || a*q+(1-a)*p) (mode-seeking), 'forward' = KL(p || a*p+(1-a)*q) (mode-covering), p=teacher q=student."}
     )
     sspo_nll_coef: float = field(
         default=0.0,
