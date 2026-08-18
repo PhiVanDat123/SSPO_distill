@@ -12,7 +12,7 @@ pip install --upgrade pip wheel setuptools
 pip install vllm==0.9.1
 # reassert the training pins (vllm may have floated some of them)
 pip install transformers==4.51.3 trl==0.9.6 accelerate==1.0.1 datasets==3.1.0 \
-    peft==0.12.0 einops==0.8.0 sentencepiece==0.2.0 tiktoken==0.8.0 scipy==1.13.1
+    peft==0.12.0 einops==0.8.0 sentencepiece==0.2.0 tiktoken==0.8.0 scipy==1.13.1 matplotlib
 # scipy pinned: newer scipy builds assume numpy>=2 (np.long) but this stack resolves numpy 1.26
 # optional: flash-attn for the HF-side training forwards (vllm has its own kernels).
 # Wheel first; else a CPU-capped source build; sdpa fallback is acceptable.
