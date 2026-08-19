@@ -1,0 +1,69 @@
+### model
+model_name_or_path: vukien2301/qwen3-0.6b-deita-sft-student
+trust_remote_code: true
+flash_attn: auto
+cache_dir: ./cache/qwen3-0.6b
+
+### smoke (12 steps) for SSPO pair 2 on the 2xH200 box.
+### Recipe = pure SSPO with all trainer fixes, per the pair-1 ablation study:
+### SimPO base + u-loss + reverse skewed KL 0.3, NO NLL anchor (best arm, 61.33 on
+### pair 1 at lr 1e-6), colocated vLLM generation. 2 GPUs: eff. batch 8 x 2 x 4 = 64.
+stage: dpo
+do_train: true
+finetuning_type: full
+pref_beta: 10.0
+pref_loss: sspo
+simpo_gamma: 2.0
+sspo_base: simpo
+sspo_reward_model: vukien2301/qwen3-1.7b-ultrafeedback-dpo-teacher
+sspo_prior: 0.5
+sspo_gamma_0: 1.0
+# n_L / (n_L + n_U) for pvdhihihi/ultra-feedback at fb0.1/ch0.1
+sspo_gamma_min: 0.2172
+sspo_gamma_decay: 0.001
+sspo_gamma_auto: true
+sspo_srkl_coef: 0.3
+sspo_srkl_alpha: 0.1
+sspo_kl_direction: reverse
+sspo_nll_coef: 0.0
+sspo_use_vllm: true
+sspo_vllm_gpu_util: 0.10
+sspo_vllm_max_model_len: 2048
+
+### dataset
+dataset: ultra_combined_fb0.1_ch0.1
+template: qwen
+cutoff_len: 1024
+max_samples: 3000
+overwrite_cache: true
+preprocessing_num_workers: 32
+dataloader_num_workers: 4
+val_size: 0.0
+
+### output
+output_dir: ./saves_qwen3_pair2/smoke_p2
+logging_steps: 1
+save_steps: 5000
+save_total_limit: 10
+save_only_model: true
+plot_loss: true
+overwrite_output_dir: true
+report_to: none
+
+### train — effective batch 64 (8 per-device x 2 GPUs x 4 accum)
+per_device_train_batch_size: 8
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-6
+num_train_epochs: 1
+max_steps: 12
+lr_scheduler_type: cosine
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+bf16: true
+optim: adamw_torch_fused
+ddp_timeout: 3600
+
+### eval
+per_device_eval_batch_size: 8
+use_reentrant_gc: false
+ddp_broadcast_buffers: false
