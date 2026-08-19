@@ -31,7 +31,7 @@ fi
 
 echo '=== TRAIN LLAMA PAIR (full) ==='
 torchrun --nproc_per_node 2 --master_port 29501 src_sspo/llamafactory/launcher.py examples/train/llama_pair/sspo_8b_to_1b.yaml 2>&1 | tee logs/train_l1.log
-ls $L1DIR/model-*.safetensors >/dev/null 2>&1 || { echo 'LLAMA MODEL MISSING — stopping queue'; exit 1; }
+ls $L1DIR/model*.safetensors >/dev/null 2>&1 || { echo 'LLAMA MODEL MISSING — stopping queue'; exit 1; }
 
 echo '=== EVAL LLAMA PAIR ==='
 bash scripts/box2_eval_all.sh "$L1DIR"

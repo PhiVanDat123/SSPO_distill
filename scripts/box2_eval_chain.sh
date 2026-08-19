@@ -13,7 +13,7 @@ tmux has-session -t =sspop2 2>/dev/null || { echo 'sspop2 never appeared within 
 echo '=== waiting for sspop2 to end ==='
 while tmux has-session -t =sspop2 2>/dev/null; do sleep 60; done
 sleep 15
-ls $P2DIR/model-*.safetensors >/dev/null 2>&1 || { echo 'P2 MODEL MISSING — aborting eval'; exit 1; }
+ls $P2DIR/model*.safetensors >/dev/null 2>&1 || { echo 'P2 MODEL MISSING — aborting eval'; exit 1; }
 
 echo '=== leaderboard suite on pair-2 model ==='
 bash scripts/box2_eval_all.sh "$P2DIR"
