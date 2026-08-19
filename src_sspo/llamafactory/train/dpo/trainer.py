@@ -349,6 +349,19 @@ class CustomDPOTrainer(DPOTrainer):
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")  # weight sync needs the in-process engine
         from vllm import LLM
 
+        # vLLM's startup check reads device-level free memory, which counts torch's
+        # cached-but-unused reservations as used; release them first.
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            print(
+                f"[sspo-vllm] rank {self.accelerator.process_index} pre-init: "
+                f"allocated={torch.cuda.memory_allocated()/2**30:.1f}G "
+                f"reserved={torch.cuda.memory_reserved()/2**30:.1f}G "
+                f"device_free={free_b/2**30:.1f}G/{total_b/2**30:.1f}G",
+                flush=True,
+            )
+            torch.cuda.empty_cache()
+
         unwrapped = self.accelerator.unwrap_model(model)
         self._vllm = LLM(
             model=unwrapped.config._name_or_path,
