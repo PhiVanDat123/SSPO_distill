@@ -14,7 +14,8 @@ echo "=== 2/3 eval venv (.venv-eval, pinned to the established protocol) ==="
 export UV_HTTP_TIMEOUT=1800
 uv venv .venv-eval --python 3.12 --seed --clear > logs/setup_venv_eval.log 2>&1
 source .venv-eval/bin/activate
-uv pip install "lm_eval[vllm]==0.4.12" "vllm==0.11.0" "transformers==4.56.2" >> logs/setup_venv_eval.log 2>&1
+# no [vllm] extra: its pin conflicts with the protocol vllm; lm_eval only needs vllm importable
+uv pip install "lm_eval==0.4.12" "vllm==0.11.0" "transformers==4.56.2" >> logs/setup_venv_eval.log 2>&1
 python -c "import lm_eval, vllm, torch; print('lm_eval', lm_eval.__version__, '| vllm', vllm.__version__, '| torch', torch.__version__)" || { echo "EVAL VENV FAILED"; exit 1; }
 deactivate
 
