@@ -83,9 +83,13 @@ def get_custom_gradient_checkpointing_func(gradient_checkpointing_func: Callable
 
     @wraps(gradient_checkpointing_func, assigned=WRAPPER_ASSIGNMENTS + ("__self__",))
     def custom_gradient_checkpointing_func(func: Callable, *args: Union["torch.Tensor", Any], **kwargs):
-        module: "torch.nn.Module" = func.__self__
+        # transformers >= 4.48 may wrap the layer call in functools.partial
+        target = func
+        while isinstance(target, partial):
+            target = target.func
+        module: Optional["torch.nn.Module"] = getattr(target, "__self__", None)
 
-        if any(param.requires_grad for param in module.parameters()):
+        if module is not None and any(param.requires_grad for param in module.parameters()):
             for arg in args:
                 if torch.is_tensor(arg) and torch.is_floating_point(arg):
                     arg.requires_grad_(True)
@@ -111,7 +115,9 @@ def _gradient_checkpointing_enable(
         raise ValueError(f"{self.__class__.__name__} does not support gradient checkpointing.")
 
     if gradient_checkpointing_kwargs is None:
-        gradient_checkpointing_kwargs = {"use_reentrant": True}
+        # non-reentrant: SSPO runs two grad-enabled forwards (labeled + generated) per backward,
+        # which breaks DDP with reentrant checkpointing ("mark a variable ready only once")
+        gradient_checkpointing_kwargs = {"use_reentrant": False}
 
     if use_unsloth_gc:
         gradient_checkpointing_func = get_unsloth_gradient_checkpointing_func()

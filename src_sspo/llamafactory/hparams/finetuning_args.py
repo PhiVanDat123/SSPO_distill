@@ -204,9 +204,33 @@ class RLHFArguments:
     )
     sspo_srkl_alpha: float = field(
         default=0.1,
-        metadata={"help": "Mixture weight for the student-detached distribution in SSPO skewed reverse KL."}
+        metadata={"help": "Skew weight alpha for the expectation distribution's own mixture component in the SSPO skewed KL."}
     )
-    
+    sspo_kl_direction: Literal["reverse", "forward"] = field(
+        default="reverse",
+        metadata={"help": "Skewed KL direction on student generations: 'reverse' = KL(q || a*q+(1-a)*p) (mode-seeking), 'forward' = KL(p || a*p+(1-a)*q) (mode-covering), p=teacher q=student."}
+    )
+    sspo_nll_coef: float = field(
+        default=0.0,
+        metadata={"help": "RPO-style NLL anchor on labeled chosen responses; bounds likelihood displacement."}
+    )
+    sspo_gamma_auto: bool = field(
+        default=True,
+        metadata={"help": "Derive sspo_gamma_decay from total steps so gamma reaches sspo_gamma_min at ~70% of training."}
+    )
+    sspo_use_vllm: bool = field(
+        default=False,
+        metadata={"help": "Generate SSPO unlabeled completions with a colocated per-rank vLLM engine instead of HF generate()."}
+    )
+    sspo_vllm_gpu_util: float = field(
+        default=0.10,
+        metadata={"help": "Fraction of GPU memory reserved by the colocated vLLM engine on each training GPU."}
+    )
+    sspo_vllm_max_model_len: int = field(
+        default=2048,
+        metadata={"help": "max_model_len for the colocated vLLM engine (prompt plus generated tokens)."}
+    )
+
     ppo_buffer_size: int = field(
         default=1,
         metadata={"help": "The number of mini-batches to make experience buffer in a PPO optimization step."},

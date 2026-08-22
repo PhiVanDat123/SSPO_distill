@@ -31,6 +31,8 @@ arXiv preprint arXiv:2403.13372.)
 
 import warnings
 import math
+import os
+import time
 from collections import defaultdict
 from contextlib import nullcontext
 from types import MethodType
@@ -113,11 +115,23 @@ class CustomDPOTrainer(DPOTrainer):
         self.sspo_prior = finetuning_args.sspo_prior
         self.sspo_srkl_coef = finetuning_args.sspo_srkl_coef
         self.sspo_srkl_alpha = finetuning_args.sspo_srkl_alpha
-        
+        self.sspo_kl_direction = getattr(finetuning_args, "sspo_kl_direction", "reverse")
+        self.sspo_nll_coef = getattr(finetuning_args, "sspo_nll_coef", 0.0)
+        self.sspo_gamma_auto = getattr(finetuning_args, "sspo_gamma_auto", True)
+        # Colocated per-rank vLLM engine for SSPO online generation (lazy; see _ensure_vllm).
+        self.sspo_use_vllm = getattr(finetuning_args, "sspo_use_vllm", False)
+        self._vllm = None
+        self._vllm_synced_step = -1
+        self._last_gen_seconds = 0.0
+
         #! EDIT : Add moving average params for reward normalization
         self.reward_norm_momentum = 0.95  # moving average momentum value
         self.running_mean = None  # moving average value
         self.running_var = None  # moving variance value
+        # Student-scale EMA over labeled policy logps: the u-loss margin must live on the
+        # student's own likelihood scale, not the fixed scorer's.
+        self.policy_running_mean = None
+        self.policy_running_var = None
         self.reward_clip_range = 5.0  # reward clipping range
         
         Trainer.__init__(self, model=model, **kwargs)
@@ -179,11 +193,11 @@ class CustomDPOTrainer(DPOTrainer):
         return super()._get_train_sampler()
 
     @override
-    def get_batch_samples(self, epoch_iterator, num_batches):
+    def get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs):
         r"""
         Replaces the method of KTO Trainer with the one of the standard Trainer.
         """
-        return Trainer.get_batch_samples(self, epoch_iterator, num_batches)
+        return Trainer.get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs)
 
     def odds_ratio_loss(self, chosen_logps: "torch.Tensor", rejected_logps: "torch.Tensor") -> "torch.Tensor":
         r"""
@@ -245,20 +259,23 @@ class CustomDPOTrainer(DPOTrainer):
         labeled_batch["num_unlabeled"] = torch.tensor([0], dtype=torch.int32, device=batch["input_ids"].device)
         return labeled_batch
 
-    def _compute_generated_srkl(
+    def _teacher_scores_on_generated(
         self,
         generated_logits: "torch.Tensor",
         generated_input_ids: "torch.Tensor",
         generated_attention_mask: "torch.Tensor",
         generated_labels: "torch.Tensor",
-    ) -> "torch.Tensor":
+    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """
-        Computes skewed reverse KL on student-generated responses:
-        KL(student || (1-alpha) * fixed_scorer + alpha * student_detached).
+        One fixed-scorer forward over student generations, reused for two outputs:
+        the skewed KL distillation loss (reverse or forward, per sspo_kl_direction)
+        and the scorer's length-normalized log-prob of each
+        generation, which is the SSPO pseudo-label decision variable (the u-loss must be
+        gated by the fixed scorer's judgment, not the student's self-likelihood).
         """
         device = generated_logits.device
-        if self.sspo_reward_model is None or self.sspo_srkl_coef <= 0 or generated_input_ids.size(0) == 0:
-            return torch.tensor([], device=device)
+        if self.sspo_reward_model is None or generated_input_ids.size(0) == 0:
+            return torch.tensor([], device=device), torch.tensor([], device=device)
 
         with torch.no_grad():
             teacher_logits = self.sspo_reward_model(
@@ -279,21 +296,144 @@ class CustomDPOTrainer(DPOTrainer):
         student_vocab_logps = generated_logits[:, :-1, :].log_softmax(-1)
         teacher_vocab_logps = teacher_logits[:, :-1, :].log_softmax(-1)
 
+        safe_labels = labels.clamp(min=0)
+        teacher_token_logps = teacher_vocab_logps.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+        fixed_generated_logps = ((teacher_token_logps * loss_mask).sum(-1) / loss_mask.sum(-1).clamp(min=1)).detach()
+
+        if self.sspo_srkl_coef <= 0:
+            return torch.tensor([], device=device), fixed_generated_logps
+
         alpha = max(min(float(self.sspo_srkl_alpha), 1.0 - 1e-6), 1e-6)
-        mix_vocab_logps = torch.logsumexp(
-            torch.stack(
-                [
-                    math.log(1 - alpha) + teacher_vocab_logps,
-                    math.log(alpha) + student_vocab_logps.detach(),
-                ],
+        if self.sspo_kl_direction == "forward":
+            # Skewed forward KL (DistiLLM): KL(p || alpha*p + (1-alpha)*q), teacher as the
+            # expectation distribution. Gradient reaches the student only through the
+            # mixture, so the student term must stay live (not detached).
+            mix_vocab_logps = torch.logsumexp(
+                torch.stack(
+                    [
+                        math.log(alpha) + teacher_vocab_logps,
+                        math.log(1 - alpha) + student_vocab_logps,
+                    ],
+                    dim=0,
+                ),
                 dim=0,
-            ),
-            dim=0,
-        )
-        srkl_per_token = (student_vocab_logps.exp() * (student_vocab_logps - mix_vocab_logps)).sum(-1)
+            )
+            srkl_per_token = (teacher_vocab_logps.exp() * (teacher_vocab_logps - mix_vocab_logps)).sum(-1)
+        else:
+            # Skewed reverse KL (DistiLLM): KL(q || alpha*q + (1-alpha)*p), student as the
+            # expectation distribution with its mixture component detached.
+            mix_vocab_logps = torch.logsumexp(
+                torch.stack(
+                    [
+                        math.log(1 - alpha) + teacher_vocab_logps,
+                        math.log(alpha) + student_vocab_logps.detach(),
+                    ],
+                    dim=0,
+                ),
+                dim=0,
+            )
+            srkl_per_token = (student_vocab_logps.exp() * (student_vocab_logps - mix_vocab_logps)).sum(-1)
         srkl_losses = (srkl_per_token * loss_mask).sum(-1) / loss_mask.sum(-1).clamp(min=1)
 
-        return srkl_losses
+        return srkl_losses, fixed_generated_logps
+
+    def _ensure_vllm(self, model: "PreTrainedModel") -> None:
+        """
+        Creates the colocated per-rank vLLM engine (TRL-style: tensor_parallel_size=1 under
+        the existing torchrun launch via external_launcher, sharing each training GPU).
+        Engine init is collective across ranks, so every rank must reach this at the same
+        call site (get_batch_loss_metrics) rather than only on ranks that hold unlabeled rows.
+        """
+        if self._vllm is not None:
+            return
+        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")  # weight sync needs the in-process engine
+        from vllm import LLM
+
+        # vLLM's startup check reads device-level free memory, which counts torch's
+        # cached-but-unused reservations as used; release them first.
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            print(
+                f"[sspo-vllm] rank {self.accelerator.process_index} pre-init: "
+                f"allocated={torch.cuda.memory_allocated()/2**30:.1f}G "
+                f"reserved={torch.cuda.memory_reserved()/2**30:.1f}G "
+                f"device_free={free_b/2**30:.1f}G/{total_b/2**30:.1f}G",
+                flush=True,
+            )
+            torch.cuda.empty_cache()
+
+        unwrapped = self.accelerator.unwrap_model(model)
+        self._vllm = LLM(
+            model=unwrapped.config._name_or_path,
+            dtype="bfloat16",
+            gpu_memory_utilization=self.finetuning_args.sspo_vllm_gpu_util,
+            max_model_len=self.finetuning_args.sspo_vllm_max_model_len,
+            distributed_executor_backend="external_launcher",
+            enable_prefix_caching=False,
+            seed=int(self.args.seed) + int(self.accelerator.process_index),
+        )
+        self._sync_vllm_weights(model)
+
+    def _vllm_model_handle(self):
+        """The engine's underlying nn.Module; the attribute path differs across vLLM versions."""
+        for path in (
+            "llm_engine.model_executor.driver_worker.model_runner.model",
+            "llm_engine.model_executor.driver_worker.worker.model_runner.model",
+            "llm_engine.engine_core.engine_core.model_executor.driver_worker.model_runner.model",
+        ):
+            obj = self._vllm
+            try:
+                for attr in path.split("."):
+                    obj = getattr(obj, attr)
+                return obj
+            except AttributeError:
+                continue
+        raise RuntimeError(
+            "Unsupported vLLM version: cannot reach the engine's model for weight sync; set `sspo_use_vllm: false`."
+        )
+
+    def _sync_vllm_weights(self, model: "PreTrainedModel") -> None:
+        """Copies the live policy weights into the colocated engine (same-GPU tensor copies)."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        handle = self._vllm_model_handle()
+        handle.load_weights((name, param.data) for name, param in unwrapped.named_parameters())
+        self._vllm_synced_step = int(self.state.global_step)
+
+    def _vllm_generate(
+        self, model: "PreTrainedModel", prompt_ids_list: List["torch.Tensor"], eos_token_id: Optional[int], device
+    ) -> List["torch.Tensor"]:
+        """Greedy completions (token ids) per prompt, matching the HF generate() settings."""
+        from vllm import SamplingParams
+
+        self._ensure_vllm(model)
+        if int(self.state.global_step) != self._vllm_synced_step:
+            self._sync_vllm_weights(model)
+
+        max_new = int(self.finetuning_args.sspo_generation_max_new_tokens)
+        max_len = int(self.finetuning_args.sspo_vllm_max_model_len)
+        prompts, params = [], []
+        for row in prompt_ids_list:
+            ids = [int(t) for t in row.tolist()]
+            if len(ids) > max_len - 1:  # defensive: keep the prompt tail, leave room to generate
+                ids = ids[-(max(max_len - max_new, 1) - 1):]
+            prompts.append({"prompt_token_ids": ids})
+            params.append(SamplingParams(temperature=0.0, max_tokens=max(min(max_new, max_len - len(ids)), 1)))
+        outputs = self._vllm.generate(prompts, params, use_tqdm=False)
+
+        completions = []
+        for out in outputs:
+            gen = out.outputs[0]
+            token_ids = list(gen.token_ids)
+            if gen.finish_reason == "stop" and eos_token_id is not None:
+                # HF generate() keeps the eos token in the sequence; normalize to that
+                # regardless of whether this vLLM version includes the stop token.
+                while token_ids and token_ids[-1] == eos_token_id:
+                    token_ids = token_ids[:-1]
+                token_ids.append(eos_token_id)
+            if not token_ids:
+                token_ids = [eos_token_id if eos_token_id is not None else 0]
+            completions.append(torch.tensor(token_ids, dtype=torch.long, device=device))
+        return completions
 
     def _generate_student_unlabeled_logps(
         self, model: "PreTrainedModel", batch: Dict[str, "torch.Tensor"]
@@ -305,8 +445,10 @@ class CustomDPOTrainer(DPOTrainer):
         num_rejected = batch["num_rejected"].item() if "num_rejected" in batch else 0
         num_unlabeled = batch["num_unlabeled"].item() if "num_unlabeled" in batch else 0
         if num_unlabeled == 0:
+            self._last_gen_seconds = 0.0
             device = next(model.parameters()).device
-            return torch.tensor([], device=device), torch.tensor([], device=device)
+            empty = torch.tensor([], device=device)
+            return empty, empty.clone(), empty.clone()
 
         start_idx = num_chosen + num_rejected
         end_idx = start_idx + num_unlabeled
@@ -330,31 +472,63 @@ class CustomDPOTrainer(DPOTrainer):
             prompt_lengths.append(prompt_len)
             prompt_ids_list.append(row_input_ids[:prompt_len])
 
-        prompt_input_ids = pad_sequence(prompt_ids_list, batch_first=True, padding_value=pad_token_id).to(device)
-        prompt_attention_mask = prompt_input_ids.ne(pad_token_id).long()
+        gen_start = time.perf_counter()
+        if self.sspo_use_vllm:
+            completions = self._vllm_generate(model, prompt_ids_list, eos_token_id, device)
+        else:
+            # Left-pad prompts: generate() appends at the sequence end, so right padding would
+            # start every completion at the padded column and condition its first token on PAD.
+            prompt_input_ids = (
+                pad_sequence([ids.flip(0) for ids in prompt_ids_list], batch_first=True, padding_value=pad_token_id)
+                .flip(1)
+                .to(device)
+            )
+            prompt_attention_mask = prompt_input_ids.ne(pad_token_id).long()
 
-        was_training = model.training
-        model.eval()
-        with torch.no_grad():
-            with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
-                generated_input_ids = unwrapped_model.generate(
-                    input_ids=prompt_input_ids,
-                    attention_mask=prompt_attention_mask,
-                    max_new_tokens=self.finetuning_args.sspo_generation_max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=pad_token_id,
-                    eos_token_id=eos_token_id,
-                )
+            was_training = model.training
+            model.eval()
+            with torch.no_grad():
+                with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
+                    generated_input_ids = unwrapped_model.generate(
+                        input_ids=prompt_input_ids,
+                        attention_mask=prompt_attention_mask,
+                        max_new_tokens=self.finetuning_args.sspo_generation_max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=pad_token_id,
+                        eos_token_id=eos_token_id,
+                    )
 
-        if was_training:
-            model.train()
+            if was_training:
+                model.train()
 
-        generated_attention_mask = generated_input_ids.ne(pad_token_id).long()
-        generated_labels = generated_input_ids.clone()
+            prompt_width = prompt_input_ids.size(1)
+            completion_ids = generated_input_ids[:, prompt_width:]
+            completions = []
+            for row_idx in range(len(prompt_ids_list)):
+                completion = completion_ids[row_idx]
+                pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
+                if pad_positions.numel() > 0:  # generate() fills finished rows with pad
+                    completion = completion[: int(pad_positions[0].item())]
+                completions.append(completion)
+        self._last_gen_seconds = time.perf_counter() - gen_start
+
+        # Re-pack each row contiguously (prompt + completion, no interior/left pads) so the
+        # student and fixed-scorer forwards score the completion tokens at the positions
+        # they were generated at.
+        packed_rows = []
+        packed_label_rows = []
         for row_idx, prompt_len in enumerate(prompt_lengths):
-            generated_labels[row_idx, :prompt_len] = IGNORE_INDEX
+            row = torch.cat([prompt_ids_list[row_idx].to(device), completions[row_idx]], dim=0)
+            row_labels = row.clone()
+            row_labels[:prompt_len] = IGNORE_INDEX
+            packed_rows.append(row)
+            packed_label_rows.append(row_labels)
 
-        generated_labels = generated_labels.masked_fill(generated_attention_mask == 0, IGNORE_INDEX)
+        generated_input_ids = pad_sequence(packed_rows, batch_first=True, padding_value=pad_token_id).to(device)
+        generated_labels = pad_sequence(packed_label_rows, batch_first=True, padding_value=IGNORE_INDEX).to(device)
+        generated_attention_mask = torch.zeros_like(generated_input_ids)
+        for row_idx, row in enumerate(packed_rows):
+            generated_attention_mask[row_idx, : row.size(0)] = 1
         generated_logits = model(
             input_ids=generated_input_ids,
             attention_mask=generated_attention_mask,
@@ -363,34 +537,49 @@ class CustomDPOTrainer(DPOTrainer):
         ).logits.to(torch.float32)
         generated_logps, generated_lengths = get_batch_logps(logits=generated_logits, labels=generated_labels)
         generated_logps = generated_logps / generated_lengths.clamp(min=1)
-        generated_srkl_losses = self._compute_generated_srkl(
+        generated_srkl_losses, fixed_generated_logps = self._teacher_scores_on_generated(
             generated_logits=generated_logits,
             generated_input_ids=generated_input_ids,
             generated_attention_mask=generated_attention_mask,
             generated_labels=generated_labels,
         )
-        return generated_logps, generated_srkl_losses
+        return generated_logps, generated_srkl_losses, fixed_generated_logps
     
+    def _current_gamma(self) -> float:
+        """
+        Labeled/unlabeled mixing weight. With sspo_gamma_auto, the decay rate is derived
+        from the run length so gamma reaches sspo_gamma_min at ~70% of training; a fixed
+        rate never reaches the floor on short runs (746 steps at 0.001 ends at 0.47).
+        """
+        t = self.state.global_step
+        gamma_decay = self.sspo_gamma_decay
+        max_steps = int(getattr(self.state, "max_steps", 0) or 0)
+        if self.sspo_gamma_auto and max_steps > 0 and 0.0 < self.sspo_gamma_min < self.sspo_gamma_0:
+            gamma_decay = math.log(self.sspo_gamma_0 / self.sspo_gamma_min) / (0.7 * max_steps)
+        return max(self.sspo_gamma_min, self.sspo_gamma_0 * math.exp(-gamma_decay * t))
+
     #! EDIT : add unlabeled data for SSPO training
     def sspo_loss(
-            self, 
-            policy_chosen_logps: "torch.Tensor", 
-            policy_rejected_logps: "torch.Tensor", 
+            self,
+            policy_chosen_logps: "torch.Tensor",
+            policy_rejected_logps: "torch.Tensor",
             policy_unlabeled_logps: "torch.Tensor",
             fixed_reward_chosen_logps: Optional["torch.Tensor"] = None,
             fixed_reward_rejected_logps: Optional["torch.Tensor"] = None,
             reference_chosen_logps: Optional["torch.Tensor"] = None,
             reference_rejected_logps: Optional["torch.Tensor"] = None,
-            reference_unlabeled_logps: Optional["torch.Tensor"] = None
+            reference_unlabeled_logps: Optional["torch.Tensor"] = None,
+            fixed_generated_logps: Optional["torch.Tensor"] = None
         ) -> "torch.Tensor":
 
         device = self.accelerator.device
-        t = self.state.global_step
-        current_gamma = max(self.sspo_gamma_min, self.sspo_gamma_0 * math.exp(-self.sspo_gamma_decay * t))
+        current_gamma = self._current_gamma()
         
         def update_labeled_reward_stats(rewards: torch.Tensor, eps: float = 1e-8) -> Tuple[torch.Tensor, torch.Tensor]:
             """Updates EMA stats from fixed-model labeled rewards only."""
             if rewards.numel() == 0:
+                if self.running_mean is not None and self.running_var is not None:
+                    return self.running_mean, torch.sqrt(self.running_var)
                 mean = torch.tensor(0.0, device=device)
                 std = torch.tensor(1.0, device=device)
                 return mean, std
@@ -422,8 +611,56 @@ class CustomDPOTrainer(DPOTrainer):
             -self.reward_clip_range,
             self.reward_clip_range,
         )
+        # Decision variable: fixed scorer's z-scored judgment of each generation (no grad).
+        # Comparing the student's self-logp against fixed-scorer statistics conflates two
+        # likelihood scales (greedy self-logps sit ~1 nat/token above the scorer's scores),
+        # which saturates the threshold test into a constant "positive" answer.
+        if fixed_generated_logps is not None and fixed_generated_logps.numel() > 0:
+            normalized_fixed_generated = torch.clamp(
+                (fixed_generated_logps - reward_mean) / reward_std,
+                -self.reward_clip_range,
+                self.reward_clip_range,
+            )
+        else:
+            normalized_fixed_generated = None
+
+        # Margin variable: student logps z-scored by an EMA over the student's own labeled
+        # logps (grad flows through policy_unlabeled_logps only).
+        def update_policy_labeled_stats(scores: torch.Tensor, eps: float = 1e-8) -> Tuple[torch.Tensor, torch.Tensor]:
+            if scores.numel() == 0:
+                if self.policy_running_mean is None or self.policy_running_var is None:
+                    return torch.tensor(0.0, device=device), torch.tensor(1.0, device=device)
+                return self.policy_running_mean, torch.sqrt(self.policy_running_var)
+
+            batch_mean = scores.mean().detach()
+            batch_var = scores.var(unbiased=False).detach() + eps
+            if self.policy_running_mean is None or self.policy_running_var is None:
+                self.policy_running_mean = batch_mean.clone()
+                self.policy_running_var = batch_var.clone()
+            else:
+                a = self.reward_norm_momentum
+                self.policy_running_mean = a * self.policy_running_mean + (1 - a) * batch_mean
+                self.policy_running_var = a * self.policy_running_var + (1 - a) * batch_var
+            return self.policy_running_mean, torch.sqrt(self.policy_running_var)
+
+        policy_labeled_parts = [
+            scores.detach() for scores in [policy_chosen_logps, policy_rejected_logps] if scores.numel() > 0
+        ]
+        policy_labeled_scores = (
+            torch.cat(policy_labeled_parts) if len(policy_labeled_parts) > 0 else torch.tensor([], device=device)
+        )
+        policy_mean, policy_std = update_policy_labeled_stats(policy_labeled_scores)
+        normalized_policy_chosen = (
+            torch.clamp(
+                (policy_chosen_logps.detach() - policy_mean) / policy_std,
+                -self.reward_clip_range,
+                self.reward_clip_range,
+            )
+            if policy_chosen_logps.numel() > 0
+            else torch.tensor([], device=device)
+        )
         normalized_generated_logps = torch.clamp(
-            (policy_unlabeled_logps - reward_mean) / reward_std,
+            (policy_unlabeled_logps - policy_mean) / policy_std,
             -self.reward_clip_range,
             self.reward_clip_range,
         )
@@ -437,21 +674,34 @@ class CustomDPOTrainer(DPOTrainer):
         else:
             pn_loss = self.simpo_loss(policy_chosen_logps, policy_rejected_logps) if policy_chosen_logps.numel() > 0 or policy_rejected_logps.numel() > 0 else torch.tensor(0.0, device=device, requires_grad=True)
 
+        # Decision threshold on the fixed scorer's scale (as in the original design).
         if normalized_fixed_chosen_rewards.numel() > 0:
             threshold = torch.min(normalized_fixed_chosen_rewards).detach()
         elif fixed_labeled_rewards.numel() > 0:
             threshold = torch.tensor(0.0, device=device)
+        elif normalized_fixed_generated is not None:
+            threshold = normalized_fixed_generated.mean().detach()
         else:
-            threshold = normalized_generated_logps.mean().detach() if normalized_generated_logps.numel() > 0 else torch.tensor(0.0, device=device)
+            threshold = torch.tensor(0.0, device=device)
+
+        # Margin center on the student's scale: the least-likely labeled chosen response.
+        if normalized_policy_chosen.numel() > 0:
+            policy_threshold = torch.min(normalized_policy_chosen).detach()
+        else:
+            policy_threshold = torch.tensor(0.0, device=device)
 
         if normalized_generated_logps.numel() > 0:
-            diff = self.beta * (normalized_generated_logps - threshold)
-            log_sigmoid_diff = F.logsigmoid(diff)
+            if normalized_fixed_generated is not None and normalized_fixed_generated.numel() == normalized_generated_logps.numel():
+                decision_scores = normalized_fixed_generated
+            else:  # fixed scorer unavailable: fall back to detached self-scores (no self-reinforcing grad)
+                decision_scores = normalized_generated_logps.detach()
+            is_positive = (decision_scores - threshold) > 0
 
-            u_loss_greater = self.sspo_prior * (-log_sigmoid_diff)
+            diff = self.beta * (normalized_generated_logps - policy_threshold)
+            u_loss_greater = self.sspo_prior * (-F.logsigmoid(diff))
             u_loss_less_equal = (1 - self.sspo_prior) * (-F.logsigmoid(-diff))
 
-            u_losses_tensor = torch.where(diff > 0, u_loss_greater, u_loss_less_equal)
+            u_losses_tensor = torch.where(is_positive, u_loss_greater, u_loss_less_equal)
             final_u_loss = u_losses_tensor.mean()
         else:
             u_losses_tensor = torch.tensor([], device=device)
@@ -483,22 +733,24 @@ class CustomDPOTrainer(DPOTrainer):
         reference_chosen_logps: Optional["torch.Tensor"],
         reference_rejected_logps: Optional["torch.Tensor"],
         reference_unlabeled_logps: Optional["torch.Tensor"] = None,
+        fixed_generated_logps: Optional["torch.Tensor"] = None,
     ) -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
         """
         Computes loss for preference learning.
         """
         device = self.accelerator.device
-        
+
         if self.loss_type == "sspo":
             losses, simpo_losses, orpo_losses, unlabeled_losses = self.sspo_loss(
-                policy_chosen_logps, 
-                policy_rejected_logps, 
+                policy_chosen_logps,
+                policy_rejected_logps,
                 policy_unlabeled_logps,
                 fixed_reward_chosen_logps,
                 fixed_reward_rejected_logps,
                 reference_chosen_logps,
                 reference_rejected_logps,
-                reference_unlabeled_logps
+                reference_unlabeled_logps,
+                fixed_generated_logps
             )
             chosen_rewards = self.beta * policy_chosen_logps.to(device)
             rejected_rewards = self.beta * policy_rejected_logps.to(device)
@@ -621,24 +873,33 @@ class CustomDPOTrainer(DPOTrainer):
         device = next(model.parameters()).device
 
         if self.loss_type == "sspo":
+            if self.sspo_use_vllm and self._vllm is None:
+                self._ensure_vllm(model)  # collective init: every rank must reach this together
             labeled_batch = self._get_labeled_batch(batch)
             has_data = (
                 labeled_batch['num_chosen'].item() > 0 or labeled_batch['num_rejected'].item() > 0
             )
-            
-            # if not has_data:
-            #     logger.warning(f"Empty labeled data detected in GPU {torch.cuda.current_device()}, skipping...")
-                
-            (policy_chosen_logps, policy_rejected_logps, policy_unlabeled_logps,
-            policy_chosen_logits, policy_rejected_logits, policy_unlabeled_logits,
-            policy_chosen_logps_avg, policy_rejected_logps_avg, policy_unlabeled_logps_avg,
-            ) = self.concatenated_forward(model, labeled_batch)
 
-            # logger.info(f"Using {'DPO' if self.finetuning_args.use_ref_model else 'SimPO'} based SSPO in GPU {torch.cuda.current_device()}")
-            
-            reference_chosen_logps, reference_rejected_logps, reference_unlabeled_logps = self.compute_reference_log_probs(model, labeled_batch)
-            fixed_reward_chosen_logps, fixed_reward_rejected_logps = self._score_labeled_with_fixed_model(labeled_batch)
-            generated_unlabeled_logps, generated_srkl_losses = self._generate_student_unlabeled_logps(model, batch)
+            if has_data:
+                (policy_chosen_logps, policy_rejected_logps, policy_unlabeled_logps,
+                policy_chosen_logits, policy_rejected_logits, policy_unlabeled_logits,
+                policy_chosen_logps_avg, policy_rejected_logps_avg, policy_unlabeled_logps_avg,
+                ) = self.concatenated_forward(model, labeled_batch)
+
+                reference_chosen_logps, reference_rejected_logps, reference_unlabeled_logps = self.compute_reference_log_probs(model, labeled_batch)
+                fixed_reward_chosen_logps, fixed_reward_rejected_logps = self._score_labeled_with_fixed_model(labeled_batch)
+            else:
+                # A micro-batch can contain zero labeled rows; a 0-row forward crashes attention reshapes.
+                empty = torch.tensor([], device=device)
+                policy_chosen_logps = policy_rejected_logps = policy_unlabeled_logps = empty
+                policy_chosen_logits = policy_rejected_logits = policy_unlabeled_logits = empty
+                policy_chosen_logps_avg = policy_rejected_logps_avg = policy_unlabeled_logps_avg = empty
+                reference_chosen_logps = reference_rejected_logps = reference_unlabeled_logps = None
+                fixed_reward_chosen_logps = fixed_reward_rejected_logps = empty
+            unlabeled_path_start = time.perf_counter()
+            generated_unlabeled_logps, generated_srkl_losses, fixed_generated_logps = self._generate_student_unlabeled_logps(model, batch)
+            metrics[f"{prefix}sspo/unlabeled_path_seconds"] = time.perf_counter() - unlabeled_path_start
+            metrics[f"{prefix}sspo/gen_seconds"] = self._last_gen_seconds
 
             losses, simpo_losses, orpo_losses, unlabeled_losses, chosen_rewards, rejected_rewards, unlabeled_rewards = self.compute_preference_loss(
                 policy_chosen_logps,
@@ -648,7 +909,8 @@ class CustomDPOTrainer(DPOTrainer):
                 fixed_reward_rejected_logps,
                 reference_chosen_logps,
                 reference_rejected_logps,
-                reference_unlabeled_logps
+                reference_unlabeled_logps,
+                fixed_generated_logps
             )
 
             sft_loss = -generated_unlabeled_logps
@@ -656,6 +918,14 @@ class CustomDPOTrainer(DPOTrainer):
                 losses = losses + self.ftx_gamma * sft_loss
             if self.sspo_srkl_coef > 0 and generated_srkl_losses.numel() > 0:
                 losses = losses + self.sspo_srkl_coef * generated_srkl_losses.mean()
+            # RPO-style NLL anchor on labeled chosen responses: bounds the likelihood
+            # displacement that reference-free margin losses otherwise allow.
+            if self.sspo_nll_coef > 0 and policy_chosen_logps.numel() > 0:
+                nll_anchor = -policy_chosen_logps.mean()
+                losses = losses + self.sspo_nll_coef * nll_anchor
+                metrics[f"{prefix}sspo/nll_anchor"] = nll_anchor.item()
+            if fixed_generated_logps is not None and fixed_generated_logps.numel() > 0:
+                metrics[f"{prefix}sspo/fixed_gen_logps"] = fixed_generated_logps.mean().item()
 
             metrics[f"{prefix}rewards/chosen"] = chosen_rewards.mean().item() if chosen_rewards.numel() > 0 else 0.0
             metrics[f"{prefix}rewards/rejected"] = rejected_rewards.mean().item() if rejected_rewards.numel() > 0 else 0.0
@@ -677,10 +947,7 @@ class CustomDPOTrainer(DPOTrainer):
             metrics[f"{prefix}sspo/srkl_loss"] = generated_srkl_losses.mean().item() if generated_srkl_losses.numel() > 0 else 0.0
             metrics[f"{prefix}sspo/srkl_coef"] = self.sspo_srkl_coef
 
-            t = self.state.global_step
-            current_gamma = max(self.sspo_gamma_min, self.sspo_gamma_0 * math.exp(-self.sspo_gamma_decay * t))
-            
-            metrics[f"{prefix}sspo/gamma"] = current_gamma
+            metrics[f"{prefix}sspo/gamma"] = self._current_gamma()
 
             if self.finetuning_args.use_ref_model:
                 metrics[f"{prefix}dpo/policy_chosen_logps"] = policy_chosen_logps.mean().item() if policy_chosen_logps.numel() > 0 else 0.0
